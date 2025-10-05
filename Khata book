@@ -1,0 +1,342 @@
+// main.dart
+import 'package:flutter/material.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'dart:convert';
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp();
+  runApp(LoanKhataApp());
+}
+
+class LoanKhataApp extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Loan Khata App',
+      theme: ThemeData(primarySwatch: Colors.green),
+      debugShowCheckedModeBanner: false,
+      home: AuthWrapper(),
+    );
+  }
+}
+
+/// ---------------- AUTH WRAPPER ----------------
+class AuthWrapper extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<User?>(
+      stream: FirebaseAuth.instance.authStateChanges(),
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return Scaffold(body: Center(child: CircularProgressIndicator()));
+        }
+        if (snapshot.hasData) {
+          return HomePage(user: snapshot.data!);
+        } else {
+          return SignInPage();
+        }
+      },
+    );
+  }
+}
+
+/// ---------------- SIGN IN PAGE ----------------
+class SignInPage extends StatelessWidget {
+  final TextEditingController phoneController = TextEditingController();
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text("Sign In | लॉगिन")),
+      body: Padding(
+        padding: EdgeInsets.all(16),
+        child: Column(children: [
+          TextField(
+            controller: phoneController,
+            keyboardType: TextInputType.phone,
+            decoration: InputDecoration(
+              labelText: 'Phone Number | फ़ोन नंबर',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          SizedBox(height: 20),
+          ElevatedButton(
+              onPressed: () async {
+                // Simple anonymous sign-in for demo
+                await FirebaseAuth.instance.signInAnonymously();
+              },
+              child: Text('Sign In | लॉगिन')),
+        ]),
+      ),
+    );
+  }
+}
+
+/// ---------------- HOME PAGE ----------------
+class HomePage extends StatefulWidget {
+  final User user;
+  HomePage({required this.user});
+
+  @override
+  _HomePageState createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  double totalAmount = 0;
+  List<Map<String, dynamic>> loans = [];
+
+  @override
+  void initState() {
+    super.initState();
+    loadLoans();
+  }
+
+  Future<void> loadLoans() async {
+    // Load from Firestore
+    final snapshot = await FirebaseFirestore.instance
+        .collection('users')
+        .doc(widget.user.uid)
+        .collection('loans')
+        .get();
+    loans = snapshot.docs.map((doc) => doc.data()).toList();
+
+    // Save locally
+    final prefs = await SharedPreferences.getInstance();
+    prefs.setStringList(
+        'loans', loans.map((l) => json.encode(l)).toList());
+
+    totalAmount = loans.fold(
+        0, (sum, l) => sum + (l['total'] ?? 0) - (l['paidAmount'] ?? 0));
+
+    setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text('Loan Khata | ऋण खाता')),
+      body: Padding(
+        padding: EdgeInsets.all(16),
+        child: Column(
+          children: [
+            Card(
+              child: ListTile(
+                title: Text('Total Loans: ${loans.length}'),
+                subtitle: Text('Total Remaining: ₹${totalAmount.toStringAsFixed(2)}'),
+              ),
+            ),
+            SizedBox(height: 20),
+            ElevatedButton(
+              onPressed: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                      builder: (_) => AddLoanPage(user: widget.user)),
+                ).then((_) => loadLoans());
+              },
+              child: Text('Add New Loan | नया ऋण जोड़ें'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                      builder: (_) => LoanListPage(user: widget.user)),
+                ).then((_) => loadLoans());
+              },
+              child: Text('View All Loans | सभी ऋण देखें'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// ---------------- ADD LOAN PAGE ----------------
+class AddLoanPage extends StatefulWidget {
+  final User user;
+  AddLoanPage({required this.user});
+
+  @override
+  _AddLoanPageState createState() => _AddLoanPageState();
+}
+
+class _AddLoanPageState extends State<AddLoanPage> {
+  final nameController = TextEditingController();
+  final principalController = TextEditingController();
+  final rateController = TextEditingController();
+  final timeController = TextEditingController();
+  final noteController = TextEditingController();
+
+  String interestType = 'Percentage';
+  String timeType = 'Year';
+  DateTime? dueDate;
+  double interest = 0;
+  double total = 0;
+
+  void calculate() {
+    double p = double.tryParse(principalController.text) ?? 0;
+    double r = double.tryParse(rateController.text) ?? 0;
+    double t = double.tryParse(timeController.text) ?? 0;
+    if (timeType == 'Month') t = t / 12;
+    if (interestType == 'Percentage') {
+      interest = (p * r * t) / 100;
+    } else {
+      interest = r * (timeType == 'Month' ? t * 12 : t);
+    }
+    total = p + interest;
+    setState(() {});
+  }
+
+  Future<void> saveLoan() async {
+    if (nameController.text.isEmpty ||
+        principalController.text.isEmpty ||
+        rateController.text.isEmpty ||
+        timeController.text.isEmpty ||
+        dueDate == null) return;
+
+    final loanData = {
+      'name': nameController.text,
+      'principal': double.parse(principalController.text),
+      'interestType': interestType,
+      'rate': double.parse(rateController.text),
+      'time': double.parse(timeController.text),
+      'timeType': timeType,
+      'interest': interest,
+      'total': total,
+      'paidAmount': 0,
+      'dueDate': dueDate!.toIso8601String(),
+      'note': noteController.text,
+    };
+
+    await FirebaseFirestore.instance
+        .collection('users')
+        .doc(widget.user.uid)
+        .collection('loans')
+        .add(loanData);
+
+    Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text('Add Loan | ऋण जोड़ें')),
+      body: SingleChildScrollView(
+        padding: EdgeInsets.all(16),
+        child: Column(
+          children: [
+            TextField(controller: nameController, decoration: InputDecoration(labelText: 'Name | नाम', border: OutlineInputBorder())),
+            SizedBox(height: 12),
+            TextField(controller: principalController, keyboardType: TextInputType.number, decoration: InputDecoration(labelText: 'Amount (₹) | राशि', border: OutlineInputBorder())),
+            SizedBox(height: 12),
+            Row(children: [
+              Expanded(child: RadioListTile<String>(
+                title: Text('Percentage (%)'),
+                value: 'Percentage',
+                groupValue: interestType,
+                onChanged: (v) => setState(() => interestType = v!),
+              )),
+              Expanded(child: RadioListTile<String>(
+                title: Text('Fixed (₹)'),
+                value: 'Fixed',
+                groupValue: interestType,
+                onChanged: (v) => setState(() => interestType = v!),
+              )),
+            ]),
+            TextField(controller: rateController, keyboardType: TextInputType.number, decoration: InputDecoration(labelText: interestType == 'Percentage' ? 'Interest Rate (%)' : 'Fixed Interest (₹)', border: OutlineInputBorder())),
+            SizedBox(height: 12),
+            Row(children: [
+              Expanded(child: TextField(controller: timeController, keyboardType: TextInputType.number, decoration: InputDecoration(labelText: 'Time | अवधि', border: OutlineInputBorder()))),
+              SizedBox(width: 10),
+              DropdownButton<String>(
+                value: timeType,
+                items: ['Month', 'Year'].map((e) => DropdownMenuItem(value: e, child: Text(e == 'Month' ? 'Month | महीना' : 'Year | वर्ष'))).toList(),
+                onChanged: (v) => setState(() => timeType = v!),
+              ),
+            ]),
+            Row(children: [
+              Text('Due Date | अंतिम तिथि: '),
+              TextButton(
+                  onPressed: () async {
+                    final picked = await showDatePicker(context: context, firstDate: DateTime.now(), lastDate: DateTime(2100), initialDate: DateTime.now());
+                    if (picked != null) setState(() => dueDate = picked);
+                  },
+                  child: Text(dueDate == null ? 'Select | चुनें' : '${dueDate!.toLocal()}'.split(' ')[0]))
+            ]),
+            TextField(controller: noteController, decoration: InputDecoration(labelText: 'Notes | टिप्पणी', border: OutlineInputBorder())),
+            SizedBox(height: 16),
+            ElevatedButton(onPressed: calculate, child: Text('Calculate | गणना करें')),
+            if (total > 0) Text('Total: ₹${total.toStringAsFixed(2)} (Interest ₹${interest.toStringAsFixed(2)})'),
+            SizedBox(height: 16),
+            ElevatedButton(onPressed: saveLoan, child: Text('Save Loan | सहेजें')),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// ---------------- LOAN LIST PAGE ----------------
+class LoanListPage extends StatefulWidget {
+  final User user;
+  LoanListPage({required this.user});
+
+  @override
+  _LoanListPageState createState() => _LoanListPageState();
+}
+
+class _LoanListPageState extends State<LoanListPage> {
+  List<Map<String, dynamic>> loans = [];
+
+  @override
+  void initState() {
+    super.initState();
+    loadLoans();
+  }
+
+  Future<void> loadLoans() async {
+    final snapshot = await FirebaseFirestore.instance
+        .collection('users')
+        .doc(widget.user.uid)
+        .collection('loans')
+        .get();
+    setState(() => loans = snapshot.docs.map((d) => d.data()).toList());
+  }
+
+  Future<void> addPayment(Map<String, dynamic> loan, double payment) async {
+    final loanId = loan['id'];
+    final docRef = FirebaseFirestore.instance
+        .collection('users')
+        .doc(widget.user.uid)
+        .collection('loans')
+        .doc(loanId);
+    await docRef.update({'paidAmount': FieldValue.increment(payment)});
+    loadLoans();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text('All Loans | सभी ऋण')),
+      body: ListView.builder(
+        itemCount: loans.length,
+        itemBuilder: (context, index) {
+          final l = loans[index];
+          final remaining = (l['total'] ?? 0) - (l['paidAmount'] ?? 0);
+          return Card(
+            child: ListTile(
+              title: Text('${l['name']} - ₹${l['principal']}'),
+              subtitle: Text('Remaining: ₹${remaining.toStringAsFixed(2)}'),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
